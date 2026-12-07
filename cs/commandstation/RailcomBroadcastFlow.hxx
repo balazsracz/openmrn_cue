@@ -200,9 +200,20 @@ class RailcomBroadcastFlow : public dcc::RailcomHubPort,
   }
 
   Action entry() override {
-    if (pending_deletions_) {
-      current_timeout_key_ = 0;
-      return call_immediately(STATE(check_timeouts));
+    {
+      OSMutexLock l(&lock_);
+      if (pending_deletions_) {
+        // Starts a timeout pass. The flag is cleared at the start of the pass,
+        // so a tracker that reaches zero while the pass is running (the DCC
+        // packets are processed on a different thread) sets it again and
+        // causes another pass. Clearing it at the end would lose such a
+        // tracker if the pass has already scanned past it: it would stay at
+        // count zero forever, keeping its channel non-empty.
+        pending_deletions_ = false;
+        current_timeout_key_ = 0;
+        new_channel_is_empty_ = (1u << size_) - 1;
+        return call_immediately(STATE(check_timeouts));
+      }
     }
     auto channel = message()->data()->channel;
     if (channel == 0xff) {
@@ -240,13 +251,11 @@ class RailcomBroadcastFlow : public dcc::RailcomHubPort,
     return call_immediately(STATE(process_ch2));
   }
 
+  /// One step of a timeout pass (started by entry()). Deletes the trackers
+  /// with zero count, sending their exit events, and recomputes
+  /// channel_is_empty_.
   Action check_timeouts() {
     OSMutexLock l(&lock_);
-    if (!pending_deletions_) return call_immediately(STATE(entry));
-
-    if (!current_timeout_key_) {
-      new_channel_is_empty_ = (1u << size_) - 1;
-    }
     // See if we need to report a channel empty.
     unsigned last_channel = current_timeout_key_ & 0xffff;
     if (current_timeout_key_ &&
@@ -271,8 +280,8 @@ class RailcomBroadcastFlow : public dcc::RailcomHubPort,
       }
       ++it;
     }
-    // Reached end, clear flag and reset key
-    pending_deletions_ = false;
+    // Reached end, reset key. pending_deletions_ is not cleared here, see
+    // entry().
     current_timeout_key_ = 0;
     channel_is_empty_ = new_channel_is_empty_;
     return call_immediately(STATE(entry));
@@ -336,6 +345,9 @@ class RailcomBroadcastFlow : public dcc::RailcomHubPort,
       auto it = trackers_.find(key);
       if (it == trackers_.end()) {
         is_new = true;
+        // The channel is not empty any more. (channel_is_empty_ is otherwise
+        // only recomputed by the timeout passes.)
+        channel_is_empty_ &= ~(1u << msg.channel);
         auto& tracker = trackers_[key];
         tracker.report_loco_seen();
         // Double count for new entries
